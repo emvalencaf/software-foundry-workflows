@@ -1,0 +1,148 @@
+name: Implement run
+
+# One run of the implement Task: admission, the session, and the end of it. The consumer keeps
+# a launcher on its default branch, because GitHub runs the workflows of the default branch for
+# issue events, and that launcher calls this workflow at a pinned tag:
+# docs/adr/0003-implement-is-started-by-a-launcher-that-pins-the-foundry.md
+on:
+  workflow_call:
+    inputs:
+      foundry-ref:
+        description: The tag of the foundry this call pins; the same as in the caller's `uses:`
+        type: string
+        required: true
+      factory-bot:
+        description: Login of the factory's GitHub App, such as my-factory[bot]
+        type: string
+        required: true
+      factory-app-client-id:
+        description: Client id of the factory's GitHub App, which pushes the work
+        type: string
+        required: true
+      check-command:
+        description: The Check of the repository; without one the Task does not run
+        type: string
+        required: true
+      transcript-certificate:
+        description: Public certificate in the repository that seals the transcript
+        type: string
+        default: .github/transcript-key.pem
+      runs-repo:
+        description: Where the transcripts are saved, as owner/name
+        type: string
+        default: emvalencaf/factory-runs
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      FACTORY_RUNS_DEPLOY_KEY:
+        required: true
+      FACTORY_RUNS_TRANSCRIPT_KEY:
+        required: true
+      FACTORY_APP_PRIVATE_KEY:
+        required: true
+      FOUNDRY_READ_TOKEN:
+        description: Read-only token for the foundry, which is private
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    name: Admission
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      admitted: ${{ steps.admit.outputs.admitted }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: development
+          persist-credentials: false
+      - name: Check out the foundry at the pinned tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emvalencaf/software-foundry
+          ref: ${{ inputs.foundry-ref }}
+          token: ${{ secrets.FOUNDRY_READ_TOKEN }}
+          path: .foundry
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: Admit the spec
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          SENDER: ${{ github.event.sender.login }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          uv run --no-project .foundry/scripts/factory_admit.py admit \
+            --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --owner "$GITHUB_REPOSITORY_OWNER" \
+            --sender "$SENDER" --actor "$ACTOR" --triggering-actor "$TRIGGERING_ACTOR"
+
+  session:
+    name: Session
+    needs: start
+    if: needs.start.outputs.admitted == 'true'
+    # One session at a time. A group keeps a single waiting run, and admission refuses the
+    # third before it gets here and cancels that one.
+    concurrency:
+      group: factory-implement
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+    # a literal ref: an expression is not allowed here. A release moves it with the rest.
+    uses: emvalencaf/software-foundry-workflows/.github/workflows/implement-session.yml@v1
+    with:
+      foundry-ref: ${{ inputs.foundry-ref }}
+      factory-bot: ${{ inputs.factory-bot }}
+      factory-app-client-id: ${{ inputs.factory-app-client-id }}
+      check-command: ${{ inputs.check-command }}
+      transcript-certificate: ${{ inputs.transcript-certificate }}
+      runs-repo: ${{ inputs.runs-repo }}
+    secrets: inherit
+
+  finish:
+    name: End of the run
+    needs: [start, session]
+    if: always() && needs.start.outputs.admitted == 'true'
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: development
+          persist-credentials: false
+      - name: Check out the foundry at the pinned tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emvalencaf/software-foundry
+          ref: ${{ inputs.foundry-ref }}
+          token: ${{ secrets.FOUNDRY_READ_TOKEN }}
+          path: .foundry
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: Free the spec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          RESULT: ${{ needs.session.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          uv run --no-project .foundry/scripts/factory_admit.py finish \
+            --repo "$GITHUB_REPOSITORY" --number "$NUMBER" --owner "$GITHUB_REPOSITORY_OWNER" \
+            --result "$RESULT" --run-url "$RUN_URL"

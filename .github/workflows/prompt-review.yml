@@ -1,0 +1,159 @@
+name: Prompt review
+
+# The prompt review Task of the foundry, called by a consumer repository. Informative: not a required
+# check. The caller holds the trigger (events, branches, paths) and passes who the factory is.
+on:
+  workflow_call:
+    inputs:
+      foundry-ref:
+        description: The tag of the foundry this call pins; the same as in the caller's `uses:`
+        type: string
+        required: true
+      factory-bot:
+        description: Login of the factory's GitHub App, such as my-factory[bot]
+        type: string
+        required: true
+      branch-prefix:
+        description: Head branches that start a review
+        type: string
+        default: feat/factory-spec-
+      stable-branch:
+        description: The branch whose copy of the repository's instructions is trusted
+        type: string
+        default: development
+      runs-repo:
+        description: Where the transcripts are saved, as owner/name
+        type: string
+        default: emvalencaf/factory-runs
+      release-branch:
+        description: Regular expression of the branches that prepare a release, empty for none
+        type: string
+        default: ""
+      release-files:
+        description: Comma separated files a release preparation may change
+        type: string
+        default: ""
+      release-folders:
+        description: Comma separated folders a release preparation may change
+        type: string
+        default: ""
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      FACTORY_RUNS_DEPLOY_KEY:
+        required: true
+      FOUNDRY_READ_TOKEN:
+        description: Read-only token for the foundry, which is private
+        required: true
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+jobs:
+  prompt-review:
+    name: Agent prompt review
+    # Only the maintainer's or the App's actions on the factory's ready pull requests: local
+    # sessions review their own work.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == github.repository_owner ||
+      github.event.pull_request.user.login == inputs.factory-bot) &&
+      (github.actor == github.repository_owner || github.actor == inputs.factory-bot) &&
+      (github.triggering_actor == github.repository_owner ||
+      github.triggering_actor == inputs.factory-bot) &&
+      !github.event.pull_request.draft && startsWith(github.head_ref, inputs.branch-prefix)
+    concurrency:
+      group: prompt-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      RELEASE_BRANCH: ${{ inputs.release-branch }}
+      RELEASE_FILES: ${{ inputs.release-files }}
+      RELEASE_FOLDERS: ${{ inputs.release-folders }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the foundry at the pinned tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emvalencaf/software-foundry
+          ref: ${{ inputs.foundry-ref }}
+          token: ${{ secrets.FOUNDRY_READ_TOKEN }}
+          path: .foundry
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Load the prompt
+        id: prompt
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          STABLE: ${{ inputs.stable-branch }}
+        run: |
+          uv run --no-project .foundry/scripts/load_prompt.py --prompt prompt-review \
+            --prompts-dir .foundry/prompts --ref "refs/remotes/origin/$STABLE" \
+            --first-line "Review pull request #$NUMBER of this repository."
+
+      - name: Prepare what the agent reads
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          uv run --no-project .foundry/scripts/prepare_review.py --review prompt \
+            --base "$BASE" --head "$HEAD" --head-ref "$HEAD_REF" \
+            --repo "$GITHUB_REPOSITORY" --out .review
+
+      - name: Review
+        id: agent
+        if: steps.prepare.outputs.has_files == 'true'
+        timeout-minutes: 15
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: ${{ inputs.factory-bot }}
+          show_full_output: false
+          # No shell, no writes and no network: the agent reads the checkout and answers.
+          claude_args: |
+            --model sonnet
+            --permission-mode default
+            --tools Read,Grep,Glob
+            --disallowedTools "Read(//proc/**),Read(./.git/**),Read(./.foundry/**)"
+            --strict-mcp-config
+          prompt: ${{ steps.prompt.outputs.prompt }}
+
+      - name: Post the review
+        if: steps.prepare.outputs.has_files == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          uv run --no-project .foundry/scripts/review_comment.py --review prompt \
+            --execution-file "$RUNNER_TEMP/claude-execution-output.json" \
+            --head "$HEAD" --spec-file .review/spec.md --out "$RUNNER_TEMP/comment.md"
+          if [ -f "$RUNNER_TEMP/comment.md" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" \
+              -F body=@"$RUNNER_TEMP/comment.md" --silent
+          fi
+
+      - name: Save the transcript
+        if: always() && steps.agent.outcome != 'skipped'
+        uses: ./.foundry/actions/save-transcript
+        with:
+          task: prompt-review
+          folder: ci/${{ github.event.repository.name }}/prompt-review
+          runs-repo: ${{ inputs.runs-repo }}
+          execution-file: ${{ runner.temp }}/claude-execution-output.json
+          deploy-key: ${{ secrets.FACTORY_RUNS_DEPLOY_KEY }}

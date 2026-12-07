@@ -1,0 +1,69 @@
+name: Implement close
+
+# Closes what the factory delivered, once the maintainer merges its pull request. "Closes"
+# does not do it when the base branch is not the default one. Called by a consumer repository
+# on pull_request closed, with the base branch filter in the caller.
+on:
+  workflow_call:
+    inputs:
+      foundry-ref:
+        description: The tag of the foundry this call pins; the same as in the caller's `uses:`
+        type: string
+        required: true
+      factory-bot:
+        description: Login of the factory's GitHub App, such as my-factory[bot]
+        type: string
+        required: true
+      branch-prefix:
+        description: Head branches of the factory's deliveries
+        type: string
+        default: feat/factory-spec-
+      stable-branch:
+        description: The branch the pull requests are merged into
+        type: string
+        default: development
+    secrets:
+      FOUNDRY_READ_TOKEN:
+        description: Read-only token for the foundry, which is private
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  close:
+    name: Close the delivered issues
+    if: >-
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == github.repository_owner ||
+      github.event.pull_request.user.login == inputs.factory-bot) &&
+      startsWith(github.event.pull_request.head.ref, inputs.branch-prefix)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.stable-branch }}
+          persist-credentials: false
+      - name: Check out the foundry at the pinned tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emvalencaf/software-foundry
+          ref: ${{ inputs.foundry-ref }}
+          token: ${{ secrets.FOUNDRY_READ_TOKEN }}
+          path: .foundry
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: Close the tickets and the spec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          uv run --no-project .foundry/scripts/factory_close.py --repo "$GITHUB_REPOSITORY" \
+            --pr "$NUMBER" --branch "$BRANCH"
